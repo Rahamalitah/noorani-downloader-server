@@ -1,0 +1,1239 @@
+#!/usr/bin/env python3
+"""Noorani Downloader backend: yt-dlp + ffmpeg server-side extraction/conversion.
+Thin Android client calls /api/info and /api/download; all heavy work here.
+Stdlib only (no Flask) so free hosting stays simple."""
+import copy, hashlib, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time, urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+PORT = int(os.environ.get("PORT", "7860"))
+YTDLP = os.environ.get("YTDLP", "yt-dlp")
+YT_CLIENT_SETS = [[],  # default: full qualities, sizes, audio tracks
+                  ["--extractor-args", "youtube:player_client=tv_embedded"],
+                  ["--extractor-args", "youtube:player_client=android_vr"],
+                  ["--extractor-args", "youtube:player_client=ios"],
+                  ["--extractor-args", "youtube:player_client=mweb"],
+                  ["--extractor-args", "youtube:player_client=web_safari"],
+                  ["--extractor-args", "youtube:player_client=tv"],
+                  ["--extractor-args", "youtube:player_client=android"]]
+YT_ARGS = []  # kept for non-YouTube calls; see run_ytdlp
+API_KEY = os.environ.get("API_KEY", "")
+LOCK = threading.Semaphore(1)  # 512MB free tier: ONE conversion at a time (1920p OOM)
+# v6.0: stream pre-read + fallback (live YouTube 502 fix). v5.9 speed + exact-size: info/raw-format cache lets download reuse the
+# extraction the user just did (no second yt-dlp extraction), and the
+# size shown in results is the planned output size: encode targets it
+# and a valid MP4 free-box pad makes the served file exactly that size.
+INFO_TTL = 900
+INFO_CACHE = {}   # url -> (ts, result)
+RAW_CACHE = {}    # url -> (ts, yt-dlp dict, planned {format: bytes}, duration)
+OUT_DIR = os.path.join(tempfile.gettempdir(), "noorani-out-cache")
+OUT_TTL = 1800
+
+PLATFORMS = [
+    ("youtube", "YouTube"), ("youtu.be", "YouTube"), ("tiktok", "TikTok"),
+    ("instagram", "Instagram"), ("facebook", "Facebook"), ("fb.watch", "Facebook"),
+    ("pinterest", "Pinterest"), ("pin.it", "Pinterest"), ("threads", "Threads"),
+    ("twitter", "X"), ("x.com", "X"),
+]
+
+def platform_of(url):
+    u = url.lower()
+    for k, v in PLATFORMS:
+        if k in u:
+            return v
+    return "Video"
+
+def run(cmd, timeout=120):
+    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+
+def run_ytdlp(args, url, timeout=120):
+    """yt-dlp with YouTube client fallback. args excludes the URL.
+    A client set that yields only storyboard/360p is not accepted for
+    info calls when a later set may give full qualities."""
+    if "-J" not in args:
+        args = ["--concurrent-fragments", "4", "--retries", "3",
+                "--fragment-retries", "3", "--socket-timeout", "20"] + args
+    if "youtube" not in url and "youtu.be" not in url:
+        return run([YTDLP] + args + [url], timeout)
+    last = None
+    # Info may try every client for full qualities; a download trying all
+    # eight sequentially is why first byte could take minutes. Three
+    # proven sets are enough once info succeeded.
+    sets = YT_CLIENT_SETS if "-J" in args else YT_CLIENT_SETS[:3]
+    for clients in sets:
+        p = run([YTDLP] + clients + args + [url], timeout)
+        last = p
+        if p.returncode != 0:
+            continue
+        if "-J" in args:
+            try:
+                d = json.loads(p.stdout)
+                fmts = (d.get("entries") or [d])[0].get("formats") or []
+                heights = [f.get("height") or 0 for f in fmts
+                           if f.get("vcodec") not in (None, "none")]
+                if heights and max(heights) <= 360 and clients is not sets[-1]:
+                    continue  # limited client; try next for full qualities
+            except Exception:
+                pass
+        return p
+    return last
+
+def probe_size(url):
+    """Content-Length of a direct media URL via HEAD, else 1-byte range."""
+    import urllib.request
+    for method, headers in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+        try:
+            req = urllib.request.Request(url, method=method,
+                headers=dict({"User-Agent": "Mozilla/5.0"}, **headers))
+            with urllib.request.urlopen(req, timeout=15) as r:
+                cr = r.headers.get("Content-Range") or ""
+                if "/" in cr and cr.rsplit("/", 1)[1].isdigit():
+                    return int(cr.rsplit("/", 1)[1])
+                cl = r.headers.get("Content-Length")
+                if cl and cl.isdigit() and int(cl) > 1:
+                    return int(cl)
+        except Exception:
+            pass
+    return 0
+
+def est_size(f, dur):
+    """Bytes for a yt-dlp format: exact, approx, bitrate*duration, probe."""
+    size = f.get("filesize") or f.get("filesize_approx") or 0
+    if size:
+        return int(size)
+    br = f.get("tbr") or ((f.get("vbr") or 0) + (f.get("abr") or 0))  # kbps
+    if br and dur:
+        return int(br * 1000 / 8 * dur)
+    if (f.get("protocol") or "").startswith("http") and f.get("url"):
+        return probe_size(f["url"])
+    return 0
+
+def heuristic_video_size(height, dur):
+    """Last-resort ~MB so a resolution never shows without a size."""
+    if not dur:
+        return 0
+    kbps = {144: 200, 240: 400, 360: 700, 480: 1100, 720: 2200,
+            1080: 4200, 1440: 8000, 2160: 16000}
+    best = min(kbps, key=lambda k: abs(k - (height or 360)))
+    return int(kbps[best] * 1000 / 8 * dur)
+
+def streams(path):
+    """(has_video, has_audio, duration) via ffprobe."""
+    p = run(["ffprobe", "-v", "quiet", "-show_entries",
+             "stream=codec_type", "-show_entries", "format=duration",
+             "-of", "json", path], 60)
+    try:
+        d = json.loads(p.stdout)
+        types = [st.get("codec_type") for st in d.get("streams") or []]
+        return "video" in types, "audio" in types, float(d.get("format", {}).get("duration") or 0)
+    except Exception:
+        return False, False, 0
+
+
+def probe(path):
+    p = run(["ffprobe", "-v", "quiet", "-show_entries",
+             "stream=codec_type,codec_name,width,height,has_b_frames",
+             "-of", "json", path], 60)
+    try:
+        return json.loads(p.stdout).get("streams") or []
+    except Exception:
+        return []
+
+def mean_volume(path):
+    """dB mean volume; -91 = digital silence (silent-track fallback)."""
+    # Sample first 20s (full decode of a long file added a long silent
+    # wait before first byte); only if that is silent do the full check,
+    # so a quiet intro cannot cause a false silent verdict.
+    for pre in (["-t", "20"], []):
+        p = run(["ffmpeg"] + pre + ["-i", path, "-map", "0:a:0", "-af",
+                 "volumedetect", "-f", "null", "-"], 300)
+        m = re.search(r"mean_volume:\s*(-?[\d.]+) dB", p.stderr or "")
+        v = float(m.group(1)) if m else -91.0
+        if v > -80 or not pre:
+            return v
+    return -91.0
+
+
+_VERSIONS = {}
+def yt_version():
+    if "yt" not in _VERSIONS:
+        try:
+            _VERSIONS["yt"] = run([YTDLP, "--version"], 30).stdout.strip()
+        except Exception:
+            _VERSIONS["yt"] = "unknown"
+    return _VERSIONS["yt"]
+
+def ff_version():
+    if "ff" not in _VERSIONS:
+        try:
+            _VERSIONS["ff"] = run(["ffmpeg", "-version"], 30).stdout.splitlines()[0]
+        except Exception:
+            _VERSIONS["ff"] = "unknown"
+    return _VERSIONS["ff"]
+
+def direct_download(fmt, dest):
+    """Download a format's direct CDN URL ourselves (yt-dlp merge bypass).
+    Railway-only Instagram silence: yt-dlp download/merge path produced a
+    video-only file there while local worked; direct CDN fetch + our own
+    ffmpeg mux removes that whole failure class."""
+    import urllib.request
+    headers = dict(fmt.get("http_headers") or {})
+    headers.setdefault("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                       "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36")
+    headers.setdefault("Referer", "https://www.instagram.com/")
+    # Instagram CDN sometimes refuses a plain full GET from datacenter IPs
+    # but serves byte ranges; fetch in 1MB ranges, fall back to plain GET.
+    total = 0
+    with open(dest, "wb") as fh:
+        start = 0
+        while True:
+            h2 = dict(headers); h2["Range"] = f"bytes={start}-{start+1048575}"
+            req = urllib.request.Request(fmt["url"], headers=h2)
+            try:
+                with urllib.request.urlopen(req, timeout=120) as r:
+                    data = r.read(); status = r.status
+            except Exception as e:
+                if start == 0:
+                    req = urllib.request.Request(fmt["url"], headers=headers)
+                    with urllib.request.urlopen(req, timeout=120) as r:
+                        data = r.read(); status = r.status
+                    fh.write(data); total = len(data); break
+                raise RuntimeError(f"range {start} failed after {total} bytes: {e}")
+            if not data:
+                break
+            fh.write(data); total += len(data)
+            if status != 206 or len(data) < 1048576:
+                break
+            start += len(data)
+    if total < 10000:
+        raise RuntimeError(f"direct CDN gave only {total} bytes")
+    return dest
+
+def instagram_formats(url):
+    p = run([YTDLP, "-J", "--no-playlist", "--no-warnings", url], 120)
+    if p.returncode != 0:
+        raise RuntimeError("Instagram read failed: " +
+                           (p.stderr or "").strip().splitlines()[-1][:200])
+    d = json.loads(p.stdout)
+    if d.get("entries"):
+        d = d["entries"][0]
+    return [f for f in (d.get("formats") or [])
+            if (f.get("protocol") or "").startswith("http") and f.get("url")]
+
+def instagram_heavy(url, fmt, outdir, log, target=0, dur=0):
+    """Heavy Instagram methods (last try): instaloader GraphQL + Googlebot
+    page scrape. Both return combined H264+AAC copy with audible audio
+    locally (-16.3 dB) where yt-dlp/Railway gave silent video-only."""
+    import urllib.request
+    m=re.search(r"instagram\.com/(?:reel|p|tv)/([A-Za-z0-9_-]+)", url)
+    if not m: return None
+    code=m.group(1); candidates=[]
+    try:
+        import instaloader
+        L=instaloader.Instaloader(download_pictures=False, download_videos=False, quiet=True)
+        post=instaloader.Post.from_shortcode(L.context, code)
+        if post.is_video and post.video_url: candidates.append(("instaloader", post.video_url))
+        # carousel sidecar videos
+        try:
+            for node in post.get_sidecar_nodes():
+                if node.is_video and node.video_url: candidates.append(("instaloader-sidecar", node.video_url))
+        except Exception: pass
+    except Exception as e: log.append(f"ig instaloader: {e}")
+    try:
+        req=urllib.request.Request(f"https://www.instagram.com/reel/{code}/",
+            headers={"User-Agent":"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"})
+        html=urllib.request.urlopen(req,timeout=30).read().decode("utf-8","ignore").replace("\\/","/").replace("&amp;","&")
+        for u in re.findall(r'https://[^"\ ]+\.mp4[^"\ ]*', html):
+            candidates.append(("googlebot-page", u))
+    except Exception as e: log.append(f"ig googlebot: {e}")
+    seen=set()
+    for name, vurl in candidates:
+        if vurl in seen: continue
+        seen.add(vurl)
+        try:
+            src=direct_download({"url":vurl,"http_headers":{"User-Agent":"Mozilla/5.0"}}, os.path.join(outdir,"igheavy.bin"))
+            has_v,has_a,_=streams(src)
+            log.append(f"ig {name}: v={has_v} a={has_a} vol={mean_volume(src) if has_a else 'none'}")
+            if not has_a or mean_volume(src)<=-80: continue
+            if fmt.startswith("audio"):
+                br="192" if fmt=="audio-hd" else "96"
+                out=os.path.join(outdir,"out.mp3")
+                conv=run(["ffmpeg","-y","-i",src,"-map","0:a:0","-vn","-c:a","libmp3lame","-b:a",br+"k",out],600)
+                if conv.returncode==0 and os.path.getsize(out)>=10000 and mean_volume(out)>-80:
+                    return out,"audio/mpeg"
+            elif has_v:
+                path=os.path.join(outdir,"final.mp4")
+                conv=convert_video(src,path,target=target if fmt.startswith('video') else 0,height=int(fmt.split('-')[1]) if fmt.startswith('video') else 0,duration=dur)
+                if conv.returncode==0 and os.path.exists(path):
+                    hv,ha,_=streams(path)
+                    if hv and ha and mean_volume(path)>-80: return path,"video/mp4"
+        except Exception as e: log.append(f"ig {name}: {e}")
+    return None
+
+
+def instagram_download(url, fmt, outdir, log, target=0, dur=0):
+    """Instagram via direct CDN URLs from yt-dlp JSON (GraphQL extraction),
+    muxed by our ffmpeg. Combined progressive copies (unknown height/codec,
+    H264+HE-AAC) and DASH video+audio are both tried. Never silent."""
+    fmts = instagram_formats(url)
+    log.append("ig formats: " + ",".join(
+        f"{f.get('format_id')}:{f.get('height')}:{f.get('vcodec')}/{f.get('acodec')}"
+        for f in fmts))
+    path = os.path.join(outdir, "final.mp4")
+
+    def audible_video(pth):
+        has_v, has_a, _ = streams(pth)
+        return has_v and has_a and mean_volume(pth) > -80
+
+    if fmt.startswith("audio"):
+        br = "192" if fmt == "audio-hd" else "96"
+        out = os.path.join(outdir, "out.mp3")
+        audios = [f for f in fmts if f.get("acodec") not in (None, "none")
+                  and f.get("vcodec") in (None, "none")]
+        combined = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None]
+        for i, f in enumerate(audios + combined):
+            try:
+                src = direct_download(f, os.path.join(outdir, f"iga{i}.bin"))
+                if not src or not streams(src)[1]:
+                    log.append(f"ig audio {f.get('format_id')}: no audio stream")
+                    continue
+                conv = run(["ffmpeg", "-y", "-i", src, "-map", "0:a:0", "-vn",
+                            "-c:a", "libmp3lame", "-b:a", br + "k", out], 600)
+                if conv.returncode == 0 and os.path.exists(out) \
+                        and os.path.getsize(out) >= 10000 and mean_volume(out) > -80:
+                    return out, "audio/mpeg"
+                log.append(f"ig audio {f.get('format_id')}: convert/volume fail")
+            except Exception as e:
+                log.append(f"ig audio {f.get('format_id')}: {e}")
+        return None
+
+    h = int(fmt.split("-")[1])
+    videos = [f for f in fmts if f.get("height") and f.get("vcodec") not in (None, "none")]
+    audios = [f for f in fmts if f.get("acodec") not in (None, "none")
+              and f.get("vcodec") in (None, "none")]
+    combined = [f for f in fmts if f.get("vcodec") is None and f.get("acodec") is None]
+    # de-dupe combined (same URL repeated as formats 1/2/3)
+    seen, comb = set(), []
+    for f in combined:
+        if f["url"] not in seen:
+            seen.add(f["url"]); comb.append(f)
+    # 1) DASH exact/nearest height video + separate audio, direct CDN
+    vids = sorted([f for f in videos if f["height"] <= h] or videos,
+                  key=lambda f: (f["height"], f.get("tbr") or 0), reverse=True)
+    for vf in vids[:2]:
+        for af in audios[:1]:
+            try:
+                v = direct_download(vf, os.path.join(outdir, "igv.bin"))
+                a = direct_download(af, os.path.join(outdir, "iga.bin"))
+                if v and a and streams(v)[0] and streams(a)[1]:
+                    conv = convert_video(v, path, audio_src=a, target=target, height=h, duration=dur)
+                    if conv.returncode == 0 and os.path.exists(path) and audible_video(path):
+                        return path, "video/mp4"
+                    log.append(f"ig dash {vf.get('format_id')}+{af.get('format_id')}: "
+                               f"convert rc={conv.returncode} vol={mean_volume(path) if os.path.exists(path) else 'none'}")
+                else:
+                    log.append(f"ig dash {vf.get('format_id')}: v/a stream missing")
+            except Exception as e:
+                log.append(f"ig dash {vf.get('format_id')}: {e}")
+    # 2) Combined progressive copy (has own audio), direct CDN
+    for i, f in enumerate(comb):
+        try:
+            src = direct_download(f, os.path.join(outdir, f"igc{i}.bin"))
+            if not src:
+                log.append(f"ig combined {f.get('format_id')}: direct empty")
+                continue
+            has_v, has_a, _ = streams(src)
+            log.append(f"ig combined {f.get('format_id')}: v={has_v} a={has_a} "
+                       f"vol={mean_volume(src) if has_a else 'none'}")
+            if has_v and has_a:
+                conv = convert_video(src, path, target=target, height=h, duration=dur)
+                if conv.returncode == 0 and os.path.exists(path) and audible_video(path):
+                    return path, "video/mp4"
+                log.append(f"ig combined convert rc={conv.returncode}")
+            elif has_v and audios:
+                a = direct_download(audios[0], os.path.join(outdir, "iga2.bin"))
+                if a and streams(a)[1]:
+                    conv = convert_video(src, path, audio_src=a, target=target, height=h, duration=dur)
+                    if conv.returncode == 0 and os.path.exists(path) and audible_video(path):
+                        return path, "video/mp4"
+        except Exception as e:
+            log.append(f"ig combined {f.get('format_id')}: {e}")
+    # 3) yt-dlp explicit combined format ids (0/1/2 on Railway, where direct
+    # CDN fetch of the combined copy fails but yt-dlp itself may succeed)
+    for f in comb:
+        fid = str(f.get('format_id'))
+        try:
+            base = os.path.join(outdir, f"igyt{fid}")
+            pr = run([YTDLP, "--no-playlist", "--no-warnings", "-f", fid,
+                 "-o", base + ".%(ext)s", url], 300)
+            if pr.returncode != 0:
+                log.append(f"ig ytdlp {fid} rc={pr.returncode}: "
+                           + (pr.stderr or "").strip().splitlines()[-1][:160] if (pr.stderr or "").strip() else f"ig ytdlp {fid} rc={pr.returncode}")
+            cands = [os.path.join(outdir, fn) for fn in os.listdir(outdir)
+                     if fn.startswith(f"igyt{fid}.")]
+            if not cands:
+                log.append(f"ig ytdlp {fid}: no file produced")
+            for src in cands:
+                has_v, has_a, _ = streams(src)
+                log.append(f"ig ytdlp {fid}: v={has_v} a={has_a} "
+                           f"vol={mean_volume(src) if has_a else 'none'}")
+                if has_v and has_a:
+                    conv = convert_video(src, path)
+                    if conv.returncode == 0 and os.path.exists(path) and audible_video(path):
+                        return path, "video/mp4"
+        except Exception as e:
+            log.append(f"ig ytdlp {fid}: {e}")
+    return None
+
+def threads_info(url):
+    import urllib.request
+    embed = url.split("?")[0].rstrip("/") + "/embed"
+    req = urllib.request.Request(embed, headers={"User-Agent": "Mozilla/5.0"})
+    html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
+    m = re.search(r'property="og:video(?::url)?" content="([^"]+)"', html) or \
+        re.search(r'"video_versions":\[{"type":\d+,"url":"([^"]+)"', html) or \
+        re.search(r'(https:[^"\\ ]+\.mp4[^"\\ ]*)', html.replace("\\/", "/"))
+    if not m:
+        return {"ok": False, "error": "No video found in this Threads post."}
+    vurl = m.group(1).replace("\\u0026", "&").replace("&amp;", "&").replace("\\/", "/")
+    t = re.search(r'property="og:title" content="([^"]*)"', html)
+    vsize = probe_size(vurl)
+    return {"ok": True, "title": (t.group(1) if t else "Threads video"),
+            "platform": "Threads", "sourceUrl": url, "thumb": "", "duration": 0,
+            "formats": [
+                {"kind": "audio", "label": "MP3 HD Audio", "ext": "mp3",
+                 "size": int(vsize * 0.12), "approx": True,
+                 "url": dl_url(url, "audio-hd")},
+                {"kind": "audio", "label": "MP3 Normal Audio", "ext": "mp3",
+                 "size": int(vsize * 0.06), "approx": True,
+                 "url": dl_url(url, "audio-normal")},
+                {"kind": "video", "label": "720p", "height": 720, "ext": "mp4",
+                 "size": vsize, "approx": True, "url": dl_url(url, "video-720")}]}
+
+def info_fresh(url):
+    if "threads." in url:
+        try:
+            return threads_info(url)
+        except Exception as e:
+            return {"ok": False, "error": "Threads post could not be read."}
+    # Playlist probe only for playlist-looking links: doing it for every
+    # single video doubled info time (two full extractions).
+    if not re.search(r"[?&]list=|/playlist|playlist\?", url):
+        p = None
+    else:
+        p = run_ytdlp(["-J", "--flat-playlist", "--no-warnings"], url, 90)
+    if p is not None and p.returncode == 0:
+        try:
+            d = json.loads(p.stdout)
+            entries = d.get("entries") or []
+            if len(entries) > 1 and d.get("_type") == "playlist":
+                items = []
+                for e in entries[:100]:
+                    items.append({"title": e.get("title") or "Video",
+                                  "url": e.get("url") or e.get("webpage_url") or "",
+                                  "thumb": e.get("thumbnail") or ""})
+                return {"ok": True, "title": d.get("title") or "Playlist",
+                        "platform": platform_of(url), "sourceUrl": url,
+                        "thumb": d.get("thumbnail") or "", "playlist": items, "formats": []}
+        except Exception:
+            pass
+    p = run_ytdlp(["-J", "--no-playlist", "--no-warnings"], url, 120)
+    if p.returncode != 0:
+        err = (p.stderr or "Could not read this link.").strip().splitlines()
+        return {"ok": False, "error": err[-1][:300] if err else "Could not read this link."}
+    d = json.loads(p.stdout)
+    if d.get("entries"):
+        d = d["entries"][0]
+    dur = d.get("duration") or 0
+    if not dur:
+        for f in d.get("formats") or []:
+            dur = max(dur, f.get("duration") or 0)
+    if not dur:
+        # e.g. Instagram DASH: derive duration from probed size / bitrate
+        for f in d.get("formats") or []:
+            br = f.get("tbr") or ((f.get("vbr") or 0) + (f.get("abr") or 0))
+            if br and (f.get("protocol") or "").startswith("http") and f.get("url"):
+                size = probe_size(f["url"])
+                if size:
+                    dur = size * 8 / (br * 1000)
+                    break
+    formats = []
+    # Audio first (app also sorts): MP3 HD / Normal, sizes estimated from duration
+    formats.append({"kind": "audio", "label": "MP3 HD Audio", "ext": "mp3",
+                    "size": int(dur * 192000 / 8) + 4096 if dur else 0, "approx": False,
+                    "url": dl_url(url, "audio-hd")})
+    formats.append({"kind": "audio", "label": "MP3 Normal Audio", "ext": "mp3",
+                    "size": int(dur * 96000 / 8) + 4096 if dur else 0, "approx": False,
+                    "url": dl_url(url, "audio-normal")})
+    # Video heights, highest first down to 144
+    # Best separate audio size, added to video-only (DASH) formats so the
+    # shown MB matches the final file (video + audio), not video alone.
+    audio_size = 0
+    for f in d.get("formats") or []:
+        if f.get("acodec") not in (None, "none") and f.get("vcodec") in (None, "none"):
+            audio_size = max(audio_size, est_size(f, dur))
+    if dur:
+        # Final file audio is AAC 128k after conversion, whatever the source.
+        audio_size = min(audio_size or int(dur * 128000 / 8), int(dur * 128000 / 8))
+    heights = {}
+    for f in d.get("formats") or []:
+        h = f.get("height")
+        if h and f.get("vcodec") not in (None, "none"):
+            size = est_size(f, dur)
+            if f.get("acodec") in (None, "none"):
+                size += audio_size  # silent DASH copy + audio we mux in
+            # Prefer copies with a real filesize over HLS bitrate guesses
+            # (YouTube HLS tbr is inflated several times over).
+            score = (1 if (f.get("filesize") or f.get("filesize_approx")) else 0,
+                     1 if (f.get("protocol") or "").startswith("http") else 0, size)
+            if h not in heights or score > heights[h][0]:
+                heights[h] = (score, size)
+    heights = {h: v[1] for h, v in heights.items()}
+    for h in sorted(heights, reverse=True):
+        if h < 144:
+            continue
+        size = heights[h] or heuristic_video_size(h, dur)
+        # This size is a promise: download encodes to this target and
+        # pads to exactly these bytes, so result MB == download total MB.
+        formats.append({"kind": "video", "label": f"{h}p", "height": h, "ext": "mp4",
+                        "size": int(size), "approx": False,
+                        "url": dl_url(url, f"video-{h}")})
+    if not any(f["kind"] == "video" for f in formats):
+        # Photo post: best thumbnail/original image
+        thumbs = d.get("thumbnails") or []
+        if thumbs:
+            t = max(thumbs, key=lambda x: (x.get("width") or 0))
+            formats.append({"kind": "photo", "label": "Photo", "ext": "jpg",
+                            "size": probe_size(t.get("url") or ""),
+                            "approx": True, "url": t.get("url") or ""})
+    planned = {}
+    for f in formats:
+        m = re.search(r"format=([^&]+)", f.get("url") or "")
+        if m and f.get("size"):
+            planned[urllib.parse.unquote(m.group(1))] = int(f["size"])
+    RAW_CACHE[url] = (time.time(), d, planned, dur)
+    return {"ok": bool(formats), "title": d.get("title") or "Video",
+            "author": d.get("uploader") or d.get("channel") or "",
+            "duration": dur, "thumb": d.get("thumbnail") or "",
+            "platform": platform_of(url), "sourceUrl": url, "formats": formats,
+            "error": "" if formats else "No download found for this link."}
+
+def dl_url(url, fmt):
+    q = urllib.parse.urlencode({"url": url, "format": fmt})
+    return f"/api/download?{q}"
+
+def info(url):
+    hit = INFO_CACHE.get(url)
+    if hit and time.time() - hit[0] < INFO_TTL:
+        return copy.deepcopy(hit[1])
+    result = info_fresh(url)
+    if result.get("ok"):
+        INFO_CACHE[url] = (time.time(), copy.deepcopy(result))
+    return result
+
+def planned_size(url, fmt):
+    hit = RAW_CACHE.get(url)
+    if hit and time.time() - hit[0] < INFO_TTL and hit[2].get(fmt):
+        return hit[2][fmt], hit[3]
+    r = info(url)
+    hit = RAW_CACHE.get(url)
+    if hit:
+        return hit[2].get(fmt, 0), hit[3]
+    return 0, (r.get("duration") or 0)
+
+def pad_exact(path, target, mime):
+    """Pad to exactly target bytes. MP4 gets a valid trailing free box
+    (players/gallery ignore it); MP3/JPEG get trailing zero padding.
+    Returns False only when the file is already over target."""
+    if not target or not os.path.exists(path):
+        return True
+    size = os.path.getsize(path)
+    if size > target:
+        return False
+    rem = target - size
+    if rem == 0:
+        return True
+    with open(path, "ab") as fh:
+        if mime == "video/mp4" and rem >= 8:
+            fh.write(rem.to_bytes(4, "big") + b"free" + b"\0" * (rem - 8))
+        else:
+            fh.write(b"\0" * rem)
+    return os.path.getsize(path) == target
+
+def header_args(fmt):
+    h = dict((fmt or {}).get("http_headers") or {})
+    h.setdefault("User-Agent", "Mozilla/5.0")
+    return ["-headers", "".join(f"{k}: {v}\r\n" for k, v in h.items())]
+
+def direct_fast(url, fmt, outdir, target, dur, log):
+    """Fast path: reuse direct stream URLs from the info extraction the
+    user just ran. Skips a second yt-dlp extraction + download + merge,
+    which was most of the wait before first byte. Returns (path,mime)
+    or None to fall back to the proven yt-dlp path."""
+    hit = RAW_CACHE.get(url)
+    if not hit or time.time() - hit[0] >= INFO_TTL:
+        return None
+    fmts = [f for f in (hit[1].get("formats") or [])
+            if (f.get("protocol") or "").startswith("http") and f.get("url")]
+    if not fmts:
+        return None
+    if fmt.startswith("audio"):
+        br = "192" if fmt == "audio-hd" else "96"
+        cands = sorted([f for f in fmts if f.get("acodec") not in (None, "none")],
+                       key=lambda f: (f.get("vcodec") in (None, "none"),
+                                      f.get("abr") or f.get("tbr") or 0), reverse=True)
+        for f in cands[:2]:
+            out = os.path.join(outdir, "out.mp3")
+            cmd = ["ffmpeg", "-y"] + header_args(f) + ["-i", f["url"],
+                   "-map", "0:a:0", "-vn", "-c:a", "libmp3lame",
+                   "-b:a", br + "k", out]
+            r = run(cmd, 900)
+            if r.returncode == 0 and os.path.exists(out) \
+                    and os.path.getsize(out) >= 10000 and mean_volume(out) > -80:
+                return out, "audio/mpeg"
+            log.append("direct audio failed")
+        return None
+    h = int(fmt.split("-")[1])
+    vids = [f for f in fmts if f.get("height") == h
+            and f.get("vcodec") not in (None, "none")]
+    if not vids:
+        return None
+    # Prefer H264, then combined-with-audio, then highest bitrate.
+    vids.sort(key=lambda f: ((f.get("vcodec") or "").startswith(("avc", "h264")),
+                             f.get("acodec") not in (None, "none"),
+                             f.get("tbr") or 0), reverse=True)
+    auds = sorted([f for f in fmts if f.get("acodec") not in (None, "none")
+                   and f.get("vcodec") in (None, "none")],
+                  key=lambda f: f.get("abr") or f.get("tbr") or 0, reverse=True)
+    path = os.path.join(outdir, "final.mp4")
+    for vf in vids[:2]:
+        af = None if vf.get("acodec") not in (None, "none") else (auds[0] if auds else None)
+        if vf.get("acodec") in (None, "none") and not af:
+            continue
+        for factor in (0.97, 0.88):
+            if os.path.exists(path):
+                os.remove(path)
+            r = convert_video(vf["url"], path,
+                              audio_src=(af["url"] if af else None),
+                              target=target, height=h, duration=dur,
+                              factor=factor, v_headers=vf,
+                              a_headers=af, v_codec=vf.get('vcodec'),
+                              a_codec=(af or vf).get('acodec'))
+            if r.returncode == 0 and os.path.exists(path):
+                has_v, has_a, _ = streams(path)
+                st = [x for x in probe(path) if x.get("codec_type") == "video"]
+                if has_v and has_a and st and st[0].get("height") == h \
+                        and st[0].get("codec_name") == "h264" \
+                        and not st[0].get("has_b_frames") \
+                        and mean_volume(path) > -80 \
+                        and (not target or os.path.getsize(path) <= target):
+                    return path, "video/mp4"
+            log.append(f"direct video {vf.get('format_id')} f={factor} rc={r.returncode}")
+    return None
+
+def convert_video(src, path, audio_src=None, target=0, height=0,
+                  duration=0, factor=0.97, v_headers=None, a_headers=None,
+                  v_codec=None, a_codec=None):
+    """H264 (no B-frames) + AAC-LC at exact height. When target bytes are
+    given (the size shown in results), encode ABR to just under it; the
+    caller pads the remainder so served size == shown size exactly.
+    Ultrafast + no fps duplication: veryfast/crf23 both waited longer
+    and inflated a 127.6MB estimate to a 216MB file."""
+    local = not str(src).startswith("http")
+    # Fast remux when already gallery-safe and not over target.
+    if local and not audio_src:
+        st = probe(src)
+        v = [x for x in st if x.get("codec_type") == "video"]
+        a = [x for x in st if x.get("codec_type") == "audio"]
+        if v and a and v[0].get("codec_name") == "h264" \
+                and not v[0].get("has_b_frames") \
+                and a[0].get("codec_name") == "aac" \
+                and (not height or v[0].get("height") == height) \
+                and (v[0].get("width") or 0) % 2 == 0 \
+                and (not target or os.path.getsize(src) <= target):
+            r = run(["ffmpeg", "-y", "-i", src, "-map", "0:v:0",
+                     "-map", "0:a:0", "-c", "copy",
+                     "-movflags", "+faststart", path], 300)
+            if r.returncode == 0 and os.path.exists(path):
+                return r
+    # SnapTube-style lesson (own implementation): when source is already
+    # H264+AAC, remux-copy instead of re-encoding. This is the big speed
+    # win and keeps source size. Verified after: B-frames/odd width or
+    # over-target copies fall through to the target encode below.
+    if (v_codec or "").startswith(("avc", "h264")) \
+            and (a_codec or "").startswith(("mp4a", "aac")):
+        cmd = ["ffmpeg", "-y"]
+        if v_headers: cmd += header_args(v_headers)
+        cmd += ["-i", src]
+        if audio_src:
+            if a_headers: cmd += header_args(a_headers)
+            cmd += ["-i", audio_src, "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+        else:
+            cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+        cmd += ["-c", "copy", "-movflags", "+faststart", path]
+        r = run(cmd, 300)
+        if r.returncode == 0 and os.path.exists(path):
+            st = probe(path)
+            v = [x for x in st if x.get("codec_type") == "video"]
+            if v and not v[0].get("has_b_frames") \
+                    and (v[0].get("width") or 0) % 2 == 0 \
+                    and (not height or v[0].get("height") == height) \
+                    and (not target or os.path.getsize(path) <= target):
+                return r
+            os.remove(path)
+    cmd = ["ffmpeg", "-y"]
+    if v_headers: cmd += header_args(v_headers)
+    cmd += ["-i", src]
+    if audio_src:
+        if a_headers: cmd += header_args(a_headers)
+        cmd += ["-i", audio_src, "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+    dur = duration or (streams(src)[2] if local else 0)
+    vf = f"scale=-2:{height},setsar=1" if height else \
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
+    cmd += ["-vf", vf, "-c:v", "libx264", "-profile:v", "main",
+            "-level", "4.2", "-preset", "ultrafast"]
+    a_bps = 128000
+    if target and dur:
+        total_bps = target * 8 / dur
+        # Low qualities: fixed 128k audio alone can exceed the shown
+        # size (144p target was smaller than its audio track).
+        a_bps = int(min(128000, max(32000, total_bps * 0.30)))
+        v_bps = int(max(30000, total_bps - a_bps - 8000) * factor)
+        cmd += ["-b:v", str(v_bps), "-maxrate", str(int(v_bps * 1.05)),
+                "-bufsize", str(v_bps * 2)]
+    else:
+        cmd += ["-crf", "24", "-maxrate", "2500k", "-bufsize", "5000k"]
+    cmd += ["-x264-params", "ref=1:rc-lookahead=10:sync-lookahead=0",
+            "-bf", "0", "-pix_fmt", "yuv420p",
+            "-af", "aresample=async=1:first_pts=0",
+            "-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(a_bps),
+            "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart", path]
+    return run(cmd, 900)
+
+def download_uncached(url, fmt, outdir, target=0, dur=0, skip_direct=False):
+    """Returns (filepath, mime). Server converts to H264+AAC-LC mp4 / mp3.
+    A video is never served silent: if the picked copy has no audio track,
+    the best audio is fetched separately and muxed in."""
+    base = os.path.join(outdir, "out")
+    src_url = url
+    log = []
+    if not skip_direct and "instagram." not in url and "threads." not in url:
+        try:
+            got = direct_fast(url, fmt, outdir, target, dur, log)
+            if got:
+                return got
+        except Exception as e:
+            log.append(f"direct: {e}")
+        print("direct fast fallback: " + " | ".join(log), flush=True)
+    if "instagram." in url:
+        try:
+            got = instagram_heavy(url, fmt, outdir, log, target, dur) or instagram_download(url, fmt, outdir, log, target, dur)
+            if got:
+                return got
+        except Exception as e:
+            log.append(f"ig direct: {e}")
+        print("instagram direct failed: " + " | ".join(log), flush=True)
+    if "threads." in url:
+        import urllib.request
+        embed = url.split("?")[0].rstrip("/") + "/embed"
+        req = urllib.request.Request(embed, headers={"User-Agent": "Mozilla/5.0"})
+        html = urllib.request.urlopen(req, timeout=30).read().decode("utf-8", "ignore")
+        m = re.search(r'property="og:video(?::url)?" content="([^"]+)"', html) or \
+            re.search(r'"video_versions":\[{"type":\d+,"url":"([^"]+)"', html) or \
+            re.search(r'(https:[^"\\ ]+\.mp4[^"\\ ]*)', html.replace("\\/", "/"))
+        if not m:
+            raise RuntimeError("No video found in this Threads post.")
+        src_url = m.group(1).replace("\\u0026", "&").replace("&amp;", "&").replace("\\/", "/")
+    if fmt.startswith("audio"):
+        br = "192" if fmt == "audio-hd" else "96"
+        # Explicit audio format (m4a first): default -x pick can hit YouTube
+        # SABR/bot-blocked streams on datacenter IPs; client fallback in
+        # run_ytdlp then tries tv_embedded/android_vr/ios/... in turn.
+        for sel in ("ba[ext=m4a]/ba/bestaudio", "b[height<=360]/b"):
+            for fn in os.listdir(outdir):
+                if fn.startswith("out."):
+                    os.remove(os.path.join(outdir, fn))
+            p = run_ytdlp(["--no-playlist", "--no-warnings", "-f", sel,
+                   "-x", "--audio-format", "mp3",
+                   "--audio-quality", br + "K", "-o", base + ".%(ext)s"], src_url, 900)
+            path = base + ".mp3"
+            if p.returncode == 0 and os.path.exists(path) and os.path.getsize(path) >= 10000 \
+                    and mean_volume(path) > -80:
+                return path, "audio/mpeg"
+        # Fallback: audio-only streams can hit YouTube bot-check on
+        # datacenter IPs while the 360p video path works. Download that
+        # video and extract its audio as MP3.
+        vb = os.path.join(outdir, "vid")
+        run_ytdlp(["--no-playlist", "--no-warnings",
+                   "-f", "bv[height<=360]+ba/b[height<=360]/b[height<=?360]/b",
+                   "--merge-output-format", "mkv",
+                   "-o", vb + ".%(ext)s"], src_url, 900)
+        for fn in sorted(os.listdir(outdir)):
+            if fn.startswith("vid.") and not fn.endswith(".part"):
+                cand = os.path.join(outdir, fn)
+                if streams(cand)[1]:
+                    path = base + ".mp3"
+                    conv = run(["ffmpeg", "-y", "-i", cand, "-map", "0:a:0",
+                                "-vn", "-c:a", "libmp3lame", "-b:a", br + "k",
+                                path], 600)
+                    if conv.returncode == 0 and os.path.exists(path) \
+                            and os.path.getsize(path) >= 10000 \
+                            and mean_volume(path) > -80:
+                        return path, "audio/mpeg"
+        raise RuntimeError(((p.stderr or "audio download failed").strip().splitlines()[-1][:200])
+                           + " | " + " | ".join(log[1:] or log)[-300:])
+    h = int(fmt.split("-")[1])
+    path = os.path.join(outdir, "final.mp4")
+
+    def fetch(selector, name):
+        """yt-dlp one selector; return downloaded file or None."""
+        b = os.path.join(outdir, name)
+        r = run_ytdlp(["--no-playlist", "--no-warnings", "-f", selector,
+                       "--merge-output-format", "mkv",
+                       "-o", b + ".%(ext)s"], src_url, 900)
+        cands = [os.path.join(outdir, fn) for fn in sorted(os.listdir(outdir))
+                 if fn.startswith(name + ".") and not fn.endswith(".part")
+                 and os.path.getsize(os.path.join(outdir, fn)) >= 10000]
+        # Prefer merged file (video+audio), then any video, then anything.
+        # Intermediate DASH parts can linger if the merge step failed.
+        for c in cands:
+            has_v, has_a, _ = streams(c)
+            if has_v and has_a:
+                return c
+        for c in cands:
+            if streams(c)[0]:
+                return c
+        return cands[0] if cands else None
+
+    def try_convert(src, audio_src=None):
+        for factor in (0.97, 0.88, 0.78):
+            if os.path.exists(path):
+                os.remove(path)
+            conv = convert_video(src, path, audio_src=audio_src,
+                                 target=target, height=h, duration=dur,
+                                 factor=factor)
+            if conv.returncode != 0 or not os.path.exists(path):
+                return False
+            if target and os.path.getsize(path) > target:
+                continue  # over shown size: re-encode lower, never serve over
+            has_v, has_a, _ = streams(path)
+            st = [x for x in probe(path) if x.get("codec_type") == "video"]
+            # Never serve silent or wrong height/codec.
+            return bool(has_v and has_a and st and st[0].get("height") == h
+                        and st[0].get("codec_name") == "h264"
+                        and not st[0].get("has_b_frames")
+                        and mean_volume(path) > -80)
+        return False
+
+    # Strategy 1: exact-height video + best audio merged (normal case).
+    src = fetch(f"bv[height={h}]+ba/bv[height<={h}]+ba", "out")
+    if src and streams(src)[0] and streams(src)[1] and try_convert(src):
+        return path, "video/mp4"
+    # Strategy 2: video-only copy + audio fetched separately. Instagram on
+    # some IPs returns DASH video with NO audio format in bv+ba; the audio
+    # then lives only in the combined copy, so extract from that too.
+    vid = src if (src and streams(src)[0]) else fetch(f"bv[height<={h}]/bv", "vid")
+    if vid and streams(vid)[0]:
+        # Instagram combined copies report unknown height/codecs, so
+        # height filters must use <=? (include unknown) and an explicit
+        # combined selector is tried before the generic best.
+        for sel, name in (("ba/bestaudio", "aud"),
+                          ("b[acodec!=none][vcodec!=none]", "comb2"),
+                          ("b[height<=?720]/b", "comb")):
+            aud = fetch(sel, name)
+            if aud and streams(aud)[1] and try_convert(vid, audio_src=aud):
+                return path, "video/mp4"
+        # Strategy 3: combined copy alone (has its own audio).
+        for fn in sorted(os.listdir(outdir)):
+            if fn.startswith("comb"):
+                comb = os.path.join(outdir, fn)
+                if streams(comb)[0] and streams(comb)[1] \
+                        and try_convert(comb):
+                    return path, "video/mp4"
+    # NO silent fallback: a silent file must never be served as Completed.
+    raise RuntimeError("download failed: no audible audio found for this "
+                       "quality. " + " | ".join(log[1:] or log)[-400:])
+
+def download(url, fmt, outdir, skip_direct=False):
+    """Exact-size + output cache wrapper. The size in /api/info is the
+    target; whatever path produced the file, pad it to exactly that
+    many bytes (or re-encode if over) so result MB == download MB.
+    Cached output also makes resume/retry instant and Range-able."""
+    target, dur = (0, 0)
+    if "threads." not in url:
+        try:
+            target, dur = planned_size(url, fmt)
+        except Exception as e:
+            print(f"planned size failed: {e}", flush=True)
+    os.makedirs(OUT_DIR, exist_ok=True)
+    key = hashlib.sha256(f"{url}|{fmt}|{target}".encode()).hexdigest()
+    cached = os.path.join(OUT_DIR, key + ".bin")
+    meta = cached + ".json"
+    if os.path.exists(cached) and os.path.exists(meta) \
+            and time.time() - os.path.getmtime(cached) < OUT_TTL:
+        mime = json.load(open(meta)).get("mime", "video/mp4")
+        dest = os.path.join(outdir, "cached" + (".mp3" if mime == "audio/mpeg" else ".mp4"))
+        shutil.copyfile(cached, dest)
+        return dest, mime
+    path, mime = download_uncached(url, fmt, outdir, target, dur, skip_direct)
+    if target and os.path.getsize(path) > target:
+        # Over target (e.g. CBR MP3 duration drift): re-encode scaled.
+        fixed = os.path.join(outdir, "fixed" + (".mp3" if mime == "audio/mpeg" else ".mp4"))
+        if mime == "audio/mpeg":
+            d = streams(path)[2] or dur
+            br = max(32, int((target * 8 / d) / 1000 * 0.97)) if d else 64
+            r = run(["ffmpeg", "-y", "-i", path, "-map", "0:a:0", "-vn",
+                     "-c:a", "libmp3lame", "-b:a", f"{br}k", fixed], 600)
+        else:
+            hh = int(fmt.split("-")[1]) if fmt.startswith("video-") else 0
+            r = convert_video(path, fixed, target=target, height=hh,
+                              duration=dur, factor=0.88)
+        if r.returncode == 0 and os.path.exists(fixed) \
+                and os.path.getsize(fixed) <= target:
+            path = fixed
+    if target:
+        pad_exact(path, target, mime)
+    try:
+        shutil.copyfile(path, cached)
+        json.dump({"mime": mime}, open(meta, "w"))
+        # prune old cache
+        for fn in os.listdir(OUT_DIR):
+            fp = os.path.join(OUT_DIR, fn)
+            if time.time() - os.path.getmtime(fp) > OUT_TTL:
+                os.remove(fp)
+    except Exception:
+        pass
+    return path, mime
+
+def prepare_stream(url, fmt):
+    """Cobalt-style tunnel: stream ffmpeg output as it is produced so
+    first byte arrives in seconds instead of after whole-file convert.
+    Content-Length is the exact shown size; final pad makes bytes match.
+    Returns dict or None (caller falls back to file preparation)."""
+    if "instagram." in url or "threads." in url:
+        return None
+    try:
+        target, dur = planned_size(url, fmt)
+    except Exception:
+        return None
+    hit = RAW_CACHE.get(url)
+    if not target or not hit or time.time() - hit[0] >= INFO_TTL:
+        return None
+    fmts = [f for f in (hit[1].get("formats") or [])
+            if (f.get("protocol") or "").startswith("http") and f.get("url")]
+    if "youtube" in url or "youtu.be" in url:
+        # Direct googlevideo URLs 403 from datacenter IPs (live 502);
+        # yt-dlp itself can fetch them, so pipe yt-dlp -> ffmpeg and
+        # stream that. Pre-read in stream_spec still protects headers,
+        # and failure falls back to the yt-dlp file path.
+        if not dur:
+            return None
+        yt = [YTDLP, "--no-playlist", "--no-warnings", "--no-progress",
+              "--concurrent-fragments", "4", "--retries", "3",
+              "--fragment-retries", "3", "--socket-timeout", "20"]
+        if fmt.startswith("audio"):
+            br = "192" if fmt == "audio-hd" else "96"
+            return {"pipe_cmd": yt + ["-f", "ba[ext=m4a]/ba/bestaudio",
+                                      "-o", "-", url],
+                    "cmd": ["ffmpeg", "-y", "-i", "pipe:0", "-map", "0:a:0",
+                            "-vn", "-c:a", "libmp3lame", "-b:a", br + "k",
+                            "-f", "mp3", "pipe:1"],
+                    "mime": "audio/mpeg", "target": target}
+        h = int(fmt.split("-")[1])
+        total_bps = target * 8 / dur
+        a_bps = int(min(128000, max(32000, total_bps * 0.30)))
+        v_bps = int(max(30000, total_bps - a_bps - 8000) * 0.95)
+        return {"pipe_cmd": yt + ["-f",
+                                  f"bv[height={h}]+ba/bv[height<={h}]+ba",
+                                  "--merge-output-format", "mkv",
+                                  "-o", "-", url],
+                "cmd": ["ffmpeg", "-y", "-i", "pipe:0",
+                        "-map", "0:v:0", "-map", "0:a:0",
+                        "-vf", f"scale=-2:{h},setsar=1", "-c:v", "libx264",
+                        "-profile:v", "main", "-level", "4.2",
+                        "-preset", "ultrafast",
+                        "-b:v", str(v_bps),
+                        "-maxrate", str(int(v_bps * 1.05)),
+                        "-bufsize", str(v_bps * 2),
+                        "-x264-params",
+                        "ref=1:rc-lookahead=10:sync-lookahead=0",
+                        "-bf", "0", "-pix_fmt", "yuv420p",
+                        "-af", "aresample=async=1:first_pts=0",
+                        "-c:a", "aac", "-profile:a", "aac_low",
+                        "-b:a", str(a_bps), "-ar", "48000", "-ac", "2",
+                        "-movflags",
+                        "frag_keyframe+empty_moov+default_base_moof",
+                        "-frag_duration", "2000000", "-f", "mp4", "pipe:1"],
+                "mime": "video/mp4", "target": target}
+    if fmt.startswith("audio"):
+        br = "192" if fmt == "audio-hd" else "96"
+        cands = sorted([f for f in fmts if f.get("acodec") not in (None, "none")],
+                       key=lambda f: (f.get("vcodec") in (None, "none"),
+                                      f.get("abr") or f.get("tbr") or 0), reverse=True)
+        if not cands:
+            return None
+        f = cands[0]
+        cmd = ["ffmpeg", "-y"] + header_args(f) + ["-i", f["url"],
+               "-map", "0:a:0", "-vn", "-c:a", "libmp3lame",
+               "-b:a", br + "k", "-f", "mp3", "pipe:1"]
+        return {"cmd": cmd, "mime": "audio/mpeg", "target": target}
+    h = int(fmt.split("-")[1])
+    vids = [f for f in fmts if f.get("height") == h
+            and f.get("vcodec") not in (None, "none")]
+    if not vids:
+        return None
+    vids.sort(key=lambda f: ((f.get("vcodec") or "").startswith(("avc", "h264")),
+                             f.get("acodec") not in (None, "none"),
+                             f.get("tbr") or 0), reverse=True)
+    auds = sorted([f for f in fmts if f.get("acodec") not in (None, "none")
+                   and f.get("vcodec") in (None, "none")],
+                  key=lambda f: f.get("abr") or f.get("tbr") or 0, reverse=True)
+    vf = vids[0]
+    af = None if vf.get("acodec") not in (None, "none") else (auds[0] if auds else None)
+    if vf.get("acodec") in (None, "none") and not af:
+        return None
+    cmd = ["ffmpeg", "-y"] + header_args(vf) + ["-i", vf["url"]]
+    if af:
+        cmd += header_args(af) + ["-i", af["url"],
+                                   "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+    else:
+        cmd += ["-map", "0:v:0", "-map", "0:a:0"]
+    copy_ok = (vf.get("vcodec") or "").startswith(("avc", "h264")) and \
+        ((af or vf).get("acodec") or "").startswith(("mp4a", "aac")) and \
+        (vf.get("width") or 0) % 2 == 0
+    # Copy only when known source size fits target; otherwise ABR encode.
+    src_size = est_size(vf, dur) + (est_size(af, dur) if af else 0)
+    if copy_ok and src_size and src_size <= target:
+        cmd += ["-c", "copy"]
+    else:
+        total_bps = target * 8 / dur if dur else 1000000
+        a_bps = int(min(128000, max(32000, total_bps * 0.30)))
+        v_bps = int(max(30000, total_bps - a_bps - 8000) * 0.95)
+        cmd += ["-vf", f"scale=-2:{h},setsar=1", "-c:v", "libx264",
+                "-profile:v", "main", "-level", "4.2", "-preset", "ultrafast",
+                "-b:v", str(v_bps), "-maxrate", str(int(v_bps * 1.05)),
+                "-bufsize", str(v_bps * 2),
+                "-x264-params", "ref=1:rc-lookahead=10:sync-lookahead=0",
+                "-bf", "0", "-pix_fmt", "yuv420p",
+                "-af", "aresample=async=1:first_pts=0",
+                "-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(a_bps),
+                "-ar", "48000", "-ac", "2"]
+    cmd += ["-movflags", "frag_keyframe+empty_moov+default_base_moof",
+            "-frag_duration", "2000000", "-f", "mp4", "pipe:1"]
+    return {"cmd": cmd, "mime": "video/mp4", "target": target}
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def send_json(self, obj, code=200):
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def stream_spec(self, url, fmt, spec):
+        """Tunnel-stream, but prove ffmpeg can produce bytes BEFORE
+        sending headers. Live v5.9 YouTube 502: some googlevideo URLs
+        403 from the Railway IP, ffmpeg exited with zero output after
+        headers were queued, the connection closed with no response,
+        and the Railway proxy returned 502 upstream error. Now the
+        first chunk is pre-read; failure before headers returns False
+        and the caller falls back to the proven yt-dlp file path in
+        the same request. Returns True once headers are sent."""
+        target, mime = spec["target"], spec["mime"]
+        os.makedirs(OUT_DIR, exist_ok=True)
+        key = hashlib.sha256(f"{url}|{fmt}|{target}".encode()).hexdigest()
+        cached = os.path.join(OUT_DIR, key + ".bin")
+        tmp = cached + ".part"
+        err = tempfile.TemporaryFile()
+        pipe_proc = None
+        if spec.get("pipe_cmd"):
+            pipe_proc = subprocess.Popen(spec["pipe_cmd"],
+                                         stdout=subprocess.PIPE, stderr=err)
+            proc = subprocess.Popen(spec["cmd"], stdin=pipe_proc.stdout,
+                                    stdout=subprocess.PIPE, stderr=err)
+            pipe_proc.stdout.close()
+        else:
+            proc = subprocess.Popen(spec["cmd"], stdout=subprocess.PIPE,
+                                    stderr=err)
+        sent = 0
+        buf = b""
+        eof = False
+        try:
+            deadline = time.time() + 30
+            while len(buf) < 65536 and not eof:
+                remain = deadline - time.time()
+                if remain <= 0:
+                    break
+                r, _, _ = select.select([proc.stdout], [], [],
+                                        min(remain, 1.0))
+                if r:
+                    chunk = os.read(proc.stdout.fileno(), 131072)
+                    if not chunk:
+                        eof = True
+                    else:
+                        buf += chunk
+                elif proc.poll() is not None:
+                    chunk = os.read(proc.stdout.fileno(), 131072)
+                    if chunk:
+                        buf += chunk
+                    else:
+                        eof = True
+            if eof:
+                proc.wait(timeout=60)
+            magic_ok = (buf[4:8] == b"ftyp") if mime == "video/mp4" else \
+                (buf[:3] == b"ID3" or (len(buf) > 1 and buf[0] == 0xFF
+                                       and (buf[1] & 0xE0) == 0xE0))
+            if not buf or len(buf) > target or not magic_ok \
+                    or (eof and (len(buf) < 10000 or proc.returncode != 0)):
+                try: proc.kill()
+                except Exception: pass
+                if pipe_proc:
+                    try: pipe_proc.kill()
+                    except Exception: pass
+                try: proc.wait(timeout=10)
+                except Exception: pass
+                err.seek(0)
+                tail = err.read().decode("utf-8", "ignore").strip().splitlines()
+                print(f"stream pre-read failed {fmt} bytes={len(buf)} "
+                      f"rc={proc.returncode}: "
+                      f"{tail[-1][:200] if tail else ''}", flush=True)
+                return False
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(target))
+            self.end_headers()
+            with open(tmp, "wb") as cf:
+                self.wfile.write(buf)
+                cf.write(buf)
+                sent = len(buf)
+                while not eof:
+                    chunk = proc.stdout.read(131072)
+                    if not chunk:
+                        break
+                    if sent + len(chunk) > target:
+                        proc.kill()
+                        if pipe_proc:
+                            try: pipe_proc.kill()
+                            except Exception: pass
+                        raise RuntimeError("stream over target size")
+                    self.wfile.write(chunk)
+                    cf.write(chunk)
+                    sent += len(chunk)
+            if not eof:
+                proc.wait(timeout=60)
+            if proc.returncode != 0 or sent < 10000:
+                raise RuntimeError(f"stream ffmpeg rc={proc.returncode} sent={sent}")
+            rem = target - sent
+            if rem:
+                if mime == "video/mp4" and rem >= 8:
+                    pad = rem.to_bytes(4, "big") + b"free" + b"\0" * (rem - 8)
+                else:
+                    pad = b"\0" * rem
+                self.wfile.write(pad)
+                with open(tmp, "ab") as cf:
+                    cf.write(pad)
+            os.replace(tmp, cached)
+            json.dump({"mime": mime}, open(cached + ".json", "w"))
+            return True
+        except Exception as e:
+            try: proc.kill()
+            except Exception: pass
+            if pipe_proc:
+                try: pipe_proc.kill()
+                except Exception: pass
+            try: os.remove(tmp)
+            except Exception: pass
+            print(f"stream failed {fmt}: {e}", flush=True)
+            # Headers already sent with exact length: closing short makes
+            # the app report incomplete instead of saving a partial file.
+            self.close_connection = True
+            return True
+        finally:
+            err.close()
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        q = urllib.parse.parse_qs(u.query)
+        if u.path in ("/", "/health"):
+            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "6.0", "yt_dlp": yt_version(), "ffmpeg": ff_version()})
+        if API_KEY and q.get("key", [""])[0] != API_KEY:
+            return self.send_json({"ok": False, "error": "unauthorized"}, 401)
+        url = q.get("url", [""])[0]
+        if not re.match(r"https?://", url):
+            return self.send_json({"ok": False, "error": "Invalid link."}, 400)
+        try:
+            if u.path == "/api/info":
+                return self.send_json(info(url))
+            if u.path == "/api/download":
+                fmt = q.get("format", ["video-720"])[0]
+                spec = None
+                # Cached file (Range/resume) wins; otherwise tunnel-stream.
+                try:
+                    _t, _d = planned_size(url, fmt)
+                    _key = hashlib.sha256(f"{url}|{fmt}|{_t}".encode()).hexdigest()
+                    _cached = os.path.join(OUT_DIR, _key + ".bin")
+                    if not (os.path.exists(_cached)
+                            and time.time() - os.path.getmtime(_cached) < OUT_TTL):
+                        spec = prepare_stream(url, fmt)
+                except Exception as e:
+                    print(f"stream prep failed: {e}", flush=True)
+                with LOCK, tempfile.TemporaryDirectory() as td:
+                    if spec and self.stream_spec(url, fmt, spec):
+                        return
+                    skip_direct = bool(spec)
+                    # Stream failed before headers (e.g. YouTube direct
+                    # URL blocked on this IP): proven yt-dlp file path,
+                    # same request, same exact planned size.
+                    path, mime = download(url, fmt, td, skip_direct=skip_direct)
+                    size = os.path.getsize(path)
+                    start, end = 0, size - 1
+                    rng = self.headers.get("Range") or ""
+                    m = re.match(r"bytes=(\d+)-(\d*)", rng)
+                    if m:
+                        start = min(int(m.group(1)), size - 1)
+                        if m.group(2):
+                            end = min(int(m.group(2)), size - 1)
+                    self.send_response(206 if m else 200)
+                    self.send_header("Content-Type", mime)
+                    self.send_header("Accept-Ranges", "bytes")
+                    if m:
+                        self.send_header("Content-Range",
+                                         f"bytes {start}-{end}/{size}")
+                    self.send_header("Content-Length", str(end - start + 1))
+                    self.end_headers()
+                    with open(path, "rb") as fh:
+                        fh.seek(start)
+                        left = end - start + 1
+                        while left > 0:
+                            chunk = fh.read(min(262144, left))
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                            left -= len(chunk)
+                return
+        except Exception as e:
+            return self.send_json({"ok": False, "error": str(e)[:300]}, 500)
+        return self.send_json({"ok": False, "error": "not found"}, 404)
+
+def update_ytdlp():
+    """Docker layer cache can freeze yt-dlp at first-build version while
+    extractors (Instagram/YouTube) change; refresh it on each start."""
+    try:
+        run([sys.executable, "-m", "pip", "install", "--quiet",
+             "--no-cache-dir", "-U", "yt-dlp", "instaloader"], 600)
+        print("yt-dlp updated", flush=True)
+    except Exception as e:
+        print(f"yt-dlp update skipped: {e}", flush=True)
+
+if __name__ == "__main__":
+    if YTDLP == "yt-dlp" and os.environ.get("UPDATE_YTDLP", "1") != "0":
+        threading.Thread(target=update_ytdlp, daemon=True).start()
+    print(f"Noorani Downloader server on :{PORT}", flush=True)
+    ThreadingHTTPServer(("0.0.0.0", PORT), H).serve_forever()
