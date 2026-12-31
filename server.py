@@ -1931,10 +1931,12 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.5", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
         if u.path == "/api/version":
             return self.send_json({"ok": True, "app": "Noorani Downloader",
-                "version": "7.4", "version_code": 64,
+                "version": "7.5", "version_code": 65,
                 "download_url": "https://drive.usercontent.google.com/download?id=18A0mIBDmVZE0etccqXT2g52bsWZbbIE8&export=download&confirm=t",
                 "size": "about 280 KB",
-                "changelog": ["Update notification when a new version is available",
+                "changelog": ["Copied link is ready in the app when you open it - just tap Download",
+                              "Link and results clear from Home after the download completes",
+                              "Update notification when a new version is available",
                               "Check for update in About and update inside the app",
                               "What's new list before and after updating",
                               "Send report goes directly to the developer server",
