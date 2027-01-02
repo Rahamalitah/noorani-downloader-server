@@ -1166,6 +1166,121 @@ def tiktok_fallback(url):
                         "thumbnail": "", "_source": "tiktok-embed"}
     return None
 
+def pinterest_fallback(url):
+    """Pinterest dusra tareeqa (2027-01-02): server IP par yt-dlp
+    block ho jata hai, to pin page khud parho (crawler/mobile UA),
+    pinimg mp4 variants + og:video nikalo. Returns yt-dlp-like dict
+    or None. Direct mp4 URLs phir direct_fast se download hotay hain."""
+    import urllib.request
+    # PinResource API pehle: page shell mein data nahi hota.
+    pidm = re.search(r"/pin/(?:[^/]*--)?(\d{6,})", url)
+    if pidm:
+        pid = pidm.group(1)
+        for host in ("www.pinterest.com", "in.pinterest.com",
+                     "api.pinterest.com"):
+            try:
+                data = json.dumps({"options": {"id": pid,
+                    "field_set_key": "detailed"}, "context": {}})
+                api = (f"https://{host}/resource/PinResource/get/?" +
+                       urllib.parse.urlencode(
+                           {"source_url": f"/pin/{pid}/", "data": data}))
+                req = urllib.request.Request(api, headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
+                    "X-Requested-With": "XMLHttpRequest",
+                    "X-Pinterest-PWS-Handler": "www/pin/[id].js",
+                    "Accept": "application/json",
+                    "Referer": f"https://www.pinterest.com/pin/{pid}/"})
+                with urllib.request.urlopen(req, timeout=25) as r:
+                    body = r.read().decode("utf-8", "ignore")
+            except Exception as e:
+                print(f"pinterest api {host}: {e}", flush=True)
+                continue
+            clean = body.replace("\\/", "/")
+            mp4s = []
+            for u in re.findall(r'https://[^"\'\\ ]+\.mp4[^"\'\\ ]*', clean):
+                u = u.split("?")[0]
+                if "pinimg" in u and u not in mp4s:
+                    mp4s.append(u)
+            if mp4s:
+                fmts = []
+                for u in mp4s:
+                    hm = re.search(r'/(\d{3,4})p/', u) or \
+                        re.search(r'_(\d{3,4})p?\.mp4', u)
+                    h = int(hm.group(1)) if hm else 720
+                    fmts.append({"url": u, "height": h, "width": h,
+                                 "vcodec": "h264", "acodec": "aac",
+                                 "protocol": "https",
+                                 "filesize": probe_size(u) or None,
+                                 "http_headers": {
+                                   "Referer": "https://www.pinterest.com/"}})
+                tm = re.search(r'"title"\s*:\s*"([^"]{1,150})"', clean)
+                th = re.search(r'https://i\.pinimg\.com/[^"\'\\ ]+\.jpg', clean)
+                dm = re.search(r'"duration"\s*:\s*(\d+)', clean)
+                dur = int(dm.group(1)) if dm else 0
+                if dur > 10000:
+                    dur //= 1000
+                return {"title": tm.group(1) if tm else "Pinterest Video",
+                        "duration": dur, "formats": fmts,
+                        "thumbnail": th.group(0) if th else "",
+                        "_source": "pinterest-api"}
+    uas = ("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+           "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
+           "Chrome/131.0 Mobile Safari/537.36",
+           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "Chrome/131.0 Safari/537.36")
+    for ua in uas:
+        try:
+            req = urllib.request.Request(url, headers={
+                "User-Agent": ua, "Accept-Language": "en-US,en;q=0.9",
+                "Referer": "https://www.pinterest.com/"})
+            with urllib.request.urlopen(req, timeout=25) as r:
+                body = r.read().decode("utf-8", "ignore")
+                final = r.geturl()
+        except Exception as e:
+            print(f"pinterest fallback {ua[:30]}: {e}", flush=True)
+            continue
+        clean = body.replace("\\/", "/").replace("&amp;", "&")
+        mp4s = []
+        for u in re.findall(r'https://[^"\'\\ ]+\.mp4[^"\'\\ ]*', clean):
+            u = u.split("?")[0]
+            if "pinimg" in u and u not in mp4s:
+                mp4s.append(u)
+        ogv = re.search(r'property="og:video(?::url)?" content="([^"]+)"', clean)
+        if ogv and ogv.group(1).startswith("http") and ogv.group(1) not in mp4s:
+            mp4s.append(ogv.group(1))
+        title = re.search(r'property="og:title" content="([^"]*)"', clean)
+        thumb = re.search(r'property="og:image" content="([^"]*)"', clean)
+        dur = 0
+        dm = re.search(r'"duration"\s*:\s*(\d+)', clean)
+        if dm:
+            dur = int(dm.group(1))
+            if dur > 10000:
+                dur //= 1000
+        if mp4s:
+            fmts = []
+            for u in mp4s:
+                hm = re.search(r'/(\d{3,4})p/', u) or re.search(r'_(\d{3,4})p?\.mp4', u) \
+                    or re.search(r'V_(\d{3,4})P', u)
+                h = int(hm.group(1)) if hm else 720
+                fmts.append({"url": u, "height": h, "width": h,
+                             "vcodec": "h264", "acodec": "aac",
+                             "protocol": "https",
+                             "filesize": probe_size(u) or None,
+                             "http_headers": {"User-Agent": ua,
+                               "Referer": "https://www.pinterest.com/"}})
+            return {"title": title.group(1) if title else "Pinterest Video",
+                    "duration": dur, "formats": fmts,
+                    "thumbnail": thumb.group(1) if thumb else "",
+                    "_source": "pinterest-page"}
+        if thumb and thumb.group(1).startswith("http"):
+            return {"title": title.group(1) if title else "Pinterest Photo",
+                    "duration": 0, "formats": [],
+                    "thumbnail": thumb.group(1),
+                    "thumbnails": [{"url": thumb.group(1), "width": 1200}],
+                    "_source": "pinterest-page"}
+    return None
+
 def info_fresh(url):
     if "threads." in url:
         try:
@@ -1194,6 +1309,11 @@ def info_fresh(url):
         except Exception:
             pass
     d = None
+    if "pinterest." in url.lower() or "pin.it" in url.lower():
+        try:
+            d = pinterest_fallback(url)
+        except Exception as e:
+            print(f"pinterest fallback: {e}", flush=True)
     is_yt = ("youtube" in url or "youtu.be" in url) and yt_video_id(url)
     if is_yt:
         # v7.0 order: Invidious(retry inside) -> Cobalt probe ->
@@ -2144,7 +2264,8 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/reports":
             given = q.get("key", [""])[0]
             ok = bool(REPORT_KEY and given == REPORT_KEY) or \
-                hashlib.sha256(given.encode()).hexdigest() == REPORT_READ_HASH
+                hashlib.sha256(given.encode()).hexdigest() == REPORT_READ_HASH or \
+                _admin_ok(given)
             if not ok:
                 return self.send_json({"ok": False, "error": "unauthorized"}, 401)
             try:
