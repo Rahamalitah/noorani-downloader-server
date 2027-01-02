@@ -2,11 +2,19 @@
 """Noorani Downloader backend: yt-dlp + ffmpeg server-side extraction/conversion.
 Thin Android client calls /api/info and /api/download; all heavy work here.
 Stdlib only (no Flask) so free hosting stays simple."""
-import copy, hashlib, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time, urllib.parse
+import copy, hashlib, hmac, json, os, re, select, shutil, subprocess, sys, tempfile, threading, time, urllib.parse, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "7860"))
 YTDLP = os.environ.get("YTDLP", "yt-dlp")
+# v7.7 (app v7.6 public release): /api/version announces app 7.6/77,
+# download via /api/app-download (counts, redirects to the public
+# Drive APK direct-download link so in-app update gets the APK).
+# Private counting: POST /api/stats/ping (anonymous install id only,
+# returns ok only), GET /api/stats key-protected (admin code SHA-256
+# hash only in code; counts never public / never in What's New).
+# Announcements: GET /api/announcements public read, POST write and
+# delete key-protected with the same admin code hash.
 # v7.6.1: report-read hash key (env REPORT_KEY value unknown/lost;
 # Muse reads reports with private key, hash only in code).
 # v7.6: TikTok quality fix (Raham screenshot 2027-01-02: SaveFrom clear,
@@ -191,6 +199,141 @@ def list_reports(limit=100):
         except Exception:
             pass
     return out[::-1]  # newest first
+
+
+# --- v7.7 private stats + announcements (merged from prepared files) ---
+ADMIN_CODE_HASH = "12bafdaf04b1a3d3204d67b8be2d610033b8501a2b9fc7a0f405de9feaa25f3c"
+STATS_FILE = os.environ.get("STATS_FILE",
+    os.path.join(tempfile.gettempdir(), "noorani-stats.json"))
+ANNOUNCE_FILE = os.environ.get("ANNOUNCE_FILE",
+    os.path.join(tempfile.gettempdir(), "noorani-announcements.json"))
+DRIVE_APK_DIRECT = ("https://drive.usercontent.google.com/download"
+    "?id=18A0mIBDmVZE0etccqXT2g52bsWZbbIE8&export=download&confirm=t")
+STATS_LOCK = threading.Lock()
+_day = lambda ts=None: time.strftime("%Y-%m-%d", time.gmtime(ts or time.time()))
+
+def _admin_ok(key):
+    if not key:
+        return False
+    env = os.environ.get("STATS_KEY") or os.environ.get("ANNOUNCE_KEY") or ""
+    if env and hmac.compare_digest(str(key), env):
+        return True
+    return hmac.compare_digest(
+        hashlib.sha256(str(key).encode()).hexdigest(), ADMIN_CODE_HASH)
+
+def _stats_load():
+    try:
+        with open(STATS_FILE) as f:
+            d = json.load(f)
+            if isinstance(d, dict):
+                d.setdefault("app_downloads", 0)
+                d.setdefault("total_downloads", 0)
+                d.setdefault("installs", {})
+                d.setdefault("active", {})
+                return d
+    except Exception:
+        pass
+    return {"app_downloads": 0, "total_downloads": 0,
+            "installs": {}, "active": {}}
+
+def _stats_save(data):
+    tmp = STATS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, STATS_FILE)
+
+def stats_ping(body):
+    """Anonymous ping; returns only ok so counts never leak."""
+    if not isinstance(body, dict):
+        body = {}
+    event = str(body.get("event", ""))[:40]
+    install_id = str(body.get("install_id", ""))[:64]
+    with STATS_LOCK:
+        data = _stats_load()
+        today = _day()
+        if install_id:
+            data["installs"].setdefault(install_id, today)
+            ids = data["active"].setdefault(today, [])
+            if install_id not in ids:
+                ids.append(install_id)
+            for d in sorted(data["active"])[:-60]:
+                del data["active"][d]
+        if event == "download_complete":
+            data["total_downloads"] += 1
+        _stats_save(data)
+    return {"ok": True}
+
+def stats_summary():
+    with STATS_LOCK:
+        data = _stats_load()
+    cutoff = _day(time.time() - 30 * 86400)
+    active30 = set()
+    for d, ids in data.get("active", {}).items():
+        if d >= cutoff:
+            active30.update(ids)
+    return {"ok": True,
+            "app_downloads": data.get("app_downloads", 0),
+            "installs": len(data.get("installs", {})),
+            "active_users_30d": len(active30),
+            "total_downloads": data.get("total_downloads", 0)}
+
+def stats_app_download():
+    with STATS_LOCK:
+        data = _stats_load()
+        data["app_downloads"] += 1
+        _stats_save(data)
+    return DRIVE_APK_DIRECT
+
+def _ann_load():
+    try:
+        with open(ANNOUNCE_FILE) as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+def _ann_save(items):
+    tmp = ANNOUNCE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(items, f)
+    os.replace(tmp, ANNOUNCE_FILE)
+
+def announcements_list():
+    with STATS_LOCK:
+        items = [a for a in _ann_load() if a.get("active", True)]
+    items.sort(key=lambda a: a.get("created_at", 0), reverse=True)
+    return {"ok": True, "announcements": [
+        {"id": a["id"], "title": a["title"], "body": a["body"],
+         "created_at": a["created_at"]} for a in items[:20]]}
+
+def announcement_create(body, key):
+    if not _admin_ok(key):
+        return None
+    if not isinstance(body, dict):
+        body = {}
+    title = str(body.get("title", "")).strip()[:120]
+    text = str(body.get("body", "")).strip()[:1000]
+    if not title or not text:
+        return {"ok": False, "error": "title and body required"}
+    item = {"id": uuid.uuid4().hex[:16], "title": title, "body": text,
+            "created_at": int(time.time()), "active": True}
+    with STATS_LOCK:
+        items = _ann_load()
+        items.append(item)
+        _ann_save(items[-100:])
+    return {"ok": True, "announcement": item}
+
+def announcement_delete(body, key):
+    if not _admin_ok(key):
+        return None
+    if not isinstance(body, dict):
+        body = {}
+    target = str(body.get("id", ""))
+    with STATS_LOCK:
+        items = _ann_load()
+        kept = [a for a in items if a.get("id") != target]
+        _ann_save(kept)
+    return {"ok": True, "deleted": len(items) - len(kept)}
 
 PLATFORMS = [
     ("youtube", "YouTube"), ("youtu.be", "YouTube"), ("tiktok", "TikTok"),
@@ -1916,6 +2059,29 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
+        if u.path in ("/api/stats/ping", "/api/announcements",
+                      "/api/announcements/delete"):
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except Exception:
+                n = 0
+            if n <= 0 or n > 65536:
+                return self.send_json({"ok": False, "error": "bad size"}, 400)
+            try:
+                body = json.loads(self.rfile.read(n).decode("utf-8", "ignore"))
+            except Exception:
+                body = {}
+            if u.path == "/api/stats/ping":
+                return self.send_json(stats_ping(body))
+            key = (self.headers.get("X-Announce-Key")
+                   or (body.get("key") if isinstance(body, dict) else ""))
+            if u.path == "/api/announcements":
+                res = announcement_create(body, key)
+            else:
+                res = announcement_delete(body, key)
+            if res is None:
+                return self.send_json({"ok": False, "error": "unauthorized"}, 401)
+            return self.send_json(res, 200 if res.get("ok") else 400)
         if u.path != "/api/report":
             return self.send_json({"ok": False, "error": "not found"}, 404)
         ip = self.client_address[0] if self.client_address else "?"
@@ -1948,20 +2114,33 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         if u.path in ("/", "/health"):
-            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.6.1", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
+            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.7", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
         if u.path == "/api/version":
             return self.send_json({"ok": True, "app": "Noorani Downloader",
-                "version": "7.5", "version_code": 65,
-                "download_url": "https://drive.usercontent.google.com/download?id=18A0mIBDmVZE0etccqXT2g52bsWZbbIE8&export=download&confirm=t",
-                "size": "about 280 KB",
-                "changelog": ["Copied link is ready in the app when you open it - just tap Download",
-                              "Link and results clear from Home after the download completes",
-                              "Update notification when a new version is available",
-                              "Check for update in About and update inside the app",
-                              "What's new list before and after updating",
-                              "Send report goes directly to the developer server",
-                              "Contact shows email only",
-                              "100% progress notification is removed when download completes"]})
+                "version": "7.6", "version_code": 77,
+                "download_url": "https://noorani-downloader-production.up.railway.app/api/app-download",
+                "size": "about 309 KB",
+                "changelog": ["Notification bell with full history - updates, downloads and announcements, unread badge",
+                              "New Settings: every option opens on its own page",
+                              "Urdu language option for the whole app",
+                              "Clear marks on the bottom tabs so you always know where you are",
+                              "History shows completed downloads only; Downloads is now in three clear parts",
+                              "YouTube now tries three ways, so more videos download successfully",
+                              "The app recovers by itself if the screen ever goes blank",
+                              "Copied link is ready in the app when you open it - just tap Download"]})
+        if u.path == "/api/announcements":
+            return self.send_json(announcements_list())
+        if u.path == "/api/stats":
+            if not _admin_ok(q.get("key", [""])[0]):
+                return self.send_json({"ok": False, "error": "unauthorized"}, 401)
+            return self.send_json(stats_summary())
+        if u.path == "/api/app-download":
+            target = stats_app_download()
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         if u.path == "/api/reports":
             given = q.get("key", [""])[0]
             ok = bool(REPORT_KEY and given == REPORT_KEY) or \
