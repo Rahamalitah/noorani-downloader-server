@@ -1197,6 +1197,51 @@ def pinterest_fallback(url):
                 print(f"pinterest api {host}: {e}", flush=True)
                 continue
             clean = body.replace("\\/", "/")
+            # Asal width/height JSON se (portrait 720x1138 ko 720p
+            # kehna galat tha, height asal wali hi label ho).
+            try:
+                _d = json.loads(body)["resource_response"]["data"]
+                _vl = ((_d.get("videos") or {}).get("video_list") or {})
+                if not _vl:
+                    for _pg in ((_d.get("story_pin_data") or {})
+                                .get("pages") or []):
+                        for _bl in (_pg.get("blocks") or []):
+                            _vl = ((_bl.get("video") or {})
+                                   .get("video_list") or {})
+                            if _vl:
+                                break
+                _fmts = []
+                for _fid, _fd in _vl.items():
+                    if not isinstance(_fd, dict):
+                        continue
+                    _u = str(_fd.get("url") or "").split("?")[0]
+                    if not _u.endswith(".mp4") or "pinimg" not in _u:
+                        continue
+                    _h = int(_fd.get("height") or 0) or 720
+                    _w = int(_fd.get("width") or 0) or _h
+                    _dur = int((_fd.get("duration") or 0) / 1000) \
+                        if (_fd.get("duration") or 0) > 1000 else \
+                        int(_fd.get("duration") or 0)
+                    _fmts.append({"url": _u, "height": _h, "width": _w,
+                                  "vcodec": "h264", "acodec": "aac",
+                                  "protocol": "https",
+                                  "filesize": probe_size(_u) or None,
+                                  "duration": _dur,
+                                  "http_headers": {
+                                    "Referer": "https://www.pinterest.com/"}})
+                if _fmts:
+                    _th = ""
+                    _imgs = _d.get("images") or {}
+                    if isinstance(_imgs, dict) and _imgs:
+                        _th = str(next(iter(_imgs.values()))
+                                  .get("url") or "")
+                    return {"title": _d.get("title") or
+                            _d.get("grid_title") or "Pinterest Video",
+                            "duration": _fmts[0].get("duration") or 0,
+                            "formats": _fmts, "thumbnail": _th,
+                            "_source": "pinterest-api"}
+            except Exception as e:
+                print(f"pinterest api parse: {e}", flush=True)
             mp4s = []
             for u in re.findall(r'https://[^"\'\\ ]+\.mp4[^"\'\\ ]*', clean):
                 u = u.split("?")[0]
