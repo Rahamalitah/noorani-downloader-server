@@ -2323,17 +2323,10 @@ class H(BaseHTTPRequestHandler):
             return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.7", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
         if u.path == "/api/version":
             return self.send_json({"ok": True, "app": "Noorani Downloader",
-                "version": "7.6", "version_code": 77,
+                "version": "7.6.1", "version_code": 81,
                 "download_url": "https://noorani-downloader-production.up.railway.app/api/app-download",
-                "size": "about 309 KB",
-                "changelog": ["Notification bell with full history - updates, downloads and announcements, unread badge",
-                              "New Settings: every option opens on its own page",
-                              "Urdu language option for the whole app",
-                              "Clear marks on the bottom tabs so you always know where you are",
-                              "History shows completed downloads only; Downloads is now in three clear parts",
-                              "YouTube now tries three ways, so more videos download successfully",
-                              "The app recovers by itself if the screen ever goes blank",
-                              "Copied link is ready in the app when you open it - just tap Download"]})
+                "size": "about 306 KB",
+                "changelog": ["Bug fixes"]})
         if u.path == "/api/announcements":
             return self.send_json(announcements_list())
         if u.path == "/api/stats":
