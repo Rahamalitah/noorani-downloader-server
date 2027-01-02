@@ -233,7 +233,15 @@ def _stats_load():
                 return d
     except Exception:
         pass
-    return {"app_downloads": 0, "total_downloads": 0,
+    # Baseline: Raham saw app_downloads=2 on 2027-01-02 before a
+    # redeploy wiped the temp stats file; never drop below that.
+    # Full durability: Muse cron snapshots stats every 15 min and
+    # restores via POST /api/stats/restore after any redeploy.
+    try:
+        base = int(os.environ.get("STATS_BASELINE", "2"))
+    except Exception:
+        base = 2
+    return {"app_downloads": base, "total_downloads": 0,
             "installs": {}, "active": {}}
 
 def _stats_save(data):
@@ -283,6 +291,30 @@ def stats_app_download():
         data["app_downloads"] += 1
         _stats_save(data)
     return DRIVE_APK_DIRECT
+
+def stats_restore(body, key):
+    """Admin-only merge of a Muse snapshot (max counts, union ids),
+    so a redeploy wiping the temp file cannot zero the counts."""
+    if not _admin_ok(key):
+        return None
+    if not isinstance(body, dict):
+        body = {}
+    with STATS_LOCK:
+        data = _stats_load()
+        for f in ("app_downloads", "total_downloads"):
+            try:
+                data[f] = max(int(data.get(f, 0)), int(body.get(f, 0)))
+            except Exception:
+                pass
+        for iid, day in (body.get("installs") or {}).items():
+            data["installs"].setdefault(str(iid)[:64], str(day)[:10])
+        for day, ids in (body.get("active") or {}).items():
+            cur = data["active"].setdefault(str(day)[:10], [])
+            for iid in ids or []:
+                if str(iid)[:64] not in cur:
+                    cur.append(str(iid)[:64])
+        _stats_save(data)
+    return stats_summary()
 
 def _ann_load():
     try:
@@ -2224,7 +2256,8 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urllib.parse.urlparse(self.path)
-        if u.path in ("/api/stats/ping", "/api/announcements",
+        if u.path in ("/api/stats/ping", "/api/stats/restore",
+                      "/api/announcements",
                       "/api/announcements/delete"):
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -2238,6 +2271,14 @@ class H(BaseHTTPRequestHandler):
                 body = {}
             if u.path == "/api/stats/ping":
                 return self.send_json(stats_ping(body))
+            if u.path == "/api/stats/restore":
+                key = (self.headers.get("X-Announce-Key")
+                       or (body.get("key") if isinstance(body, dict) else ""))
+                res = stats_restore(body, key)
+                if res is None:
+                    return self.send_json(
+                        {"ok": False, "error": "unauthorized"}, 401)
+                return self.send_json(res)
             key = (self.headers.get("X-Announce-Key")
                    or (body.get("key") if isinstance(body, dict) else ""))
             if u.path == "/api/announcements":
@@ -2298,7 +2339,11 @@ class H(BaseHTTPRequestHandler):
         if u.path == "/api/stats":
             if not _admin_ok(q.get("key", [""])[0]):
                 return self.send_json({"ok": False, "error": "unauthorized"}, 401)
-            return self.send_json(stats_summary())
+            out = stats_summary()
+            if q.get("full", [""])[0] == "1":
+                with STATS_LOCK:
+                    out["snapshot"] = _stats_load()
+            return self.send_json(out)
         if u.path == "/api/app-download":
             target = stats_app_download()
             self.send_response(302)
