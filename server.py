@@ -7,6 +7,20 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "7860"))
 YTDLP = os.environ.get("YTDLP", "yt-dlp")
+# v7.6: TikTok quality fix (Raham screenshot 2027-01-02: SaveFrom clear,
+# Noorani heavily pixelated). Cause: top TikTok copy is HEVC 720x1280
+# 719k total; converting to H264 with preset ultrafast, -bf 0, ref=1,
+# tight VBV (maxrate 1.05x) at the HEVC size destroyed detail
+# (local SSIM 0.837 vs source). Native H264 copy was also re-encoded
+# because remux/verify rejected has_b_frames, though the clear
+# SaveFrom/native copy itself has B-frames=2 and plays in gallery.
+# Fix: preset veryfast (superfast above 1280 height), B-frames 3,
+# maxrate 1.5x/bufsize 3x, rc-lookahead=30 (local SSIM 0.925 same
+# size); B-frame rejection removed so native H264+AAC remux-copies
+# at source quality; HEVC-source qualities plan 1.35x size in info
+# (H264 needs more bitrate than HEVC for same quality; shown size
+# is still the exact served size, SSIM 0.952 at 1.35x locally).
+# Server-only: no app APK change.
 # v7.5: /api/version in-app update (latest app, changelog, Drive APK).
 # v7.4: auto crash reports. POST /api/report stores a sanitised
 # report (app version/android/model/platform/error only, no personal
@@ -831,7 +845,6 @@ def alt_youtube_download(url, fmt, outdir, target, dur, log):
                     st = [x for x in probe(path) if x.get("codec_type") == "video"]
                     if has_v and has_a and st and st[0].get("height") == h \
                             and st[0].get("codec_name") == "h264" \
-                            and not st[0].get("has_b_frames") \
                             and mean_volume(path) > -80 \
                             and (not target or os.path.getsize(path) <= target):
                         return path, "video/mp4"
@@ -1134,13 +1147,18 @@ def info_fresh(url):
                      1 if (f.get("protocol") or "").startswith("http") else 0,
                      f.get("tbr") or 0, size)
             if short not in heights or score > heights[short][0]:
-                heights[short] = (score, size, h, w)
+                heights[short] = (score, size, h, w, f.get("vcodec") or "")
     kept = []
     for short in sorted(heights, reverse=True):
         if short < 144:
             continue
-        _, size, h, w = heights[short]
+        _, size, h, w, vcodec = heights[short]
         size = size or heuristic_video_size(short, dur)
+        # v7.6: HEVC source must be re-encoded to H264, which needs
+        # ~1.35x the bitrate for the same quality. Plan (and show)
+        # that bigger size; exact-size promise is unchanged.
+        if vcodec.startswith(("h265", "hevc", "bytevc", "hev1", "hvc1")):
+            size = int(size * 1.35)
         # Same bytes (within 3%) as a higher kept quality = duplicate
         # copy of the same stream; listing both is a fake choice.
         if any(size and ks and abs(size - ks) <= 0.03 * max(size, ks)
@@ -1316,7 +1334,6 @@ def direct_fast(url, fmt, outdir, target, dur, log):
                 st = [x for x in probe(path) if x.get("codec_type") == "video"]
                 if has_v and has_a and st and st[0].get("height") == h \
                         and st[0].get("codec_name") == "h264" \
-                        and not st[0].get("has_b_frames") \
                         and mean_volume(path) > -80 \
                         and (not target or os.path.getsize(path) <= target):
                     return path, "video/mp4"
@@ -1326,11 +1343,11 @@ def direct_fast(url, fmt, outdir, target, dur, log):
 def convert_video(src, path, audio_src=None, target=0, height=0,
                   duration=0, factor=0.97, v_headers=None, a_headers=None,
                   v_codec=None, a_codec=None):
-    """H264 (no B-frames) + AAC-LC at exact height. When target bytes are
-    given (the size shown in results), encode ABR to just under it; the
-    caller pads the remainder so served size == shown size exactly.
-    Ultrafast + no fps duplication: veryfast/crf23 both waited longer
-    and inflated a 127.6MB estimate to a 216MB file."""
+    """H264 + AAC-LC at exact height. When target bytes are given (the
+    size shown in results), encode ABR to just under it; the caller
+    pads the remainder so served size == shown size exactly.
+    v7.6 quality: veryfast + B-frames (ultrafast/-bf 0 pixelated
+    HEVC->H264 conversions, SSIM 0.837 -> 0.925 same size locally)."""
     local = not str(src).startswith("http")
     # Fast remux when already gallery-safe and not over target.
     if local and not audio_src:
@@ -1338,7 +1355,6 @@ def convert_video(src, path, audio_src=None, target=0, height=0,
         v = [x for x in st if x.get("codec_type") == "video"]
         a = [x for x in st if x.get("codec_type") == "audio"]
         if v and a and v[0].get("codec_name") == "h264" \
-                and not v[0].get("has_b_frames") \
                 and a[0].get("codec_name") == "aac" \
                 and (not height or v[0].get("height") == height) \
                 and (v[0].get("width") or 0) % 2 == 0 \
@@ -1367,8 +1383,7 @@ def convert_video(src, path, audio_src=None, target=0, height=0,
         if r.returncode == 0 and os.path.exists(path):
             st = probe(path)
             v = [x for x in st if x.get("codec_type") == "video"]
-            if v and not v[0].get("has_b_frames") \
-                    and (v[0].get("width") or 0) % 2 == 0 \
+            if v and (v[0].get("width") or 0) % 2 == 0 \
                     and (not height or v[0].get("height") == height) \
                     and (not target or os.path.getsize(path) <= target):
                 return r
@@ -1384,8 +1399,9 @@ def convert_video(src, path, audio_src=None, target=0, height=0,
     dur = duration or (streams(src)[2] if local else 0)
     vf = f"scale=-2:{height},setsar=1" if height else \
         "scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1"
+    preset = "veryfast" if (height or 720) <= 1280 else "superfast"
     cmd += ["-vf", vf, "-c:v", "libx264", "-profile:v", "main",
-            "-level", "4.2", "-preset", "ultrafast"]
+            "-level", "4.2", "-preset", preset]
     a_bps = 128000
     if target and dur:
         total_bps = target * 8 / dur
@@ -1393,12 +1409,12 @@ def convert_video(src, path, audio_src=None, target=0, height=0,
         # size (144p target was smaller than its audio track).
         a_bps = int(min(128000, max(32000, total_bps * 0.30)))
         v_bps = int(max(30000, total_bps - a_bps - 8000) * factor)
-        cmd += ["-b:v", str(v_bps), "-maxrate", str(int(v_bps * 1.05)),
-                "-bufsize", str(v_bps * 2)]
+        cmd += ["-b:v", str(v_bps), "-maxrate", str(int(v_bps * 1.5)),
+                "-bufsize", str(v_bps * 3)]
     else:
         cmd += ["-crf", "24", "-maxrate", "2500k", "-bufsize", "5000k"]
-    cmd += ["-x264-params", "ref=1:rc-lookahead=10:sync-lookahead=0",
-            "-bf", "0", "-pix_fmt", "yuv420p",
+    cmd += ["-x264-params", "rc-lookahead=30",
+            "-bf", "3", "-pix_fmt", "yuv420p",
             "-af", "aresample=async=1:first_pts=0",
             "-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(a_bps),
             "-ar", "48000", "-ac", "2",
@@ -1527,7 +1543,6 @@ def download_uncached(url, fmt, outdir, target=0, dur=0, skip_direct=False):
             # Never serve silent or wrong height/codec.
             return bool(has_v and has_a and st and st[0].get("height") == h
                         and st[0].get("codec_name") == "h264"
-                        and not st[0].get("has_b_frames")
                         and mean_volume(path) > -80)
         return False
 
@@ -1689,13 +1704,12 @@ def prepare_stream(url, fmt):
                         "-map", "0:v:0", "-map", "0:a:0",
                         "-vf", f"scale=-2:{h},setsar=1", "-c:v", "libx264",
                         "-profile:v", "main", "-level", "4.2",
-                        "-preset", "ultrafast",
+                        "-preset", "veryfast" if h <= 1280 else "superfast",
                         "-b:v", str(v_bps),
-                        "-maxrate", str(int(v_bps * 1.05)),
-                        "-bufsize", str(v_bps * 2),
-                        "-x264-params",
-                        "ref=1:rc-lookahead=10:sync-lookahead=0",
-                        "-bf", "0", "-pix_fmt", "yuv420p",
+                        "-maxrate", str(int(v_bps * 1.5)),
+                        "-bufsize", str(v_bps * 3),
+                        "-x264-params", "rc-lookahead=30",
+                        "-bf", "3", "-pix_fmt", "yuv420p",
                         "-af", "aresample=async=1:first_pts=0",
                         "-c:a", "aac", "-profile:a", "aac_low",
                         "-b:a", str(a_bps), "-ar", "48000", "-ac", "2",
@@ -1748,11 +1762,12 @@ def prepare_stream(url, fmt):
         a_bps = int(min(128000, max(32000, total_bps * 0.30)))
         v_bps = int(max(30000, total_bps - a_bps - 8000) * 0.90)
         cmd += ["-vf", f"scale=-2:{h},setsar=1", "-c:v", "libx264",
-                "-profile:v", "main", "-level", "4.2", "-preset", "ultrafast",
-                "-b:v", str(v_bps), "-maxrate", str(int(v_bps * 1.05)),
-                "-bufsize", str(v_bps * 2),
-                "-x264-params", "ref=1:rc-lookahead=10:sync-lookahead=0",
-                "-bf", "0", "-pix_fmt", "yuv420p",
+                "-profile:v", "main", "-level", "4.2",
+                "-preset", "veryfast" if h <= 1280 else "superfast",
+                "-b:v", str(v_bps), "-maxrate", str(int(v_bps * 1.5)),
+                "-bufsize", str(v_bps * 3),
+                "-x264-params", "rc-lookahead=30",
+                "-bf", "3", "-pix_fmt", "yuv420p",
                 "-af", "aresample=async=1:first_pts=0",
                 "-c:a", "aac", "-profile:a", "aac_low", "-b:a", str(a_bps),
                 "-ar", "48000", "-ac", "2"]
@@ -1928,7 +1943,7 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         if u.path in ("/", "/health"):
-            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.5", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
+            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.6", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
         if u.path == "/api/version":
             return self.send_json({"ok": True, "app": "Noorani Downloader",
                 "version": "7.5", "version_code": 65,
