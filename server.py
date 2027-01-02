@@ -1180,7 +1180,7 @@ def pinterest_fallback(url):
                      "api.pinterest.com"):
             try:
                 data = json.dumps({"options": {"id": pid,
-                    "field_set_key": "detailed"}, "context": {}})
+                    "field_set_key": "unauth_react_main_pin"}, "context": {}})
                 api = (f"https://{host}/resource/PinResource/get/?" +
                        urllib.parse.urlencode(
                            {"source_url": f"/pin/{pid}/", "data": data}))
@@ -1188,7 +1188,7 @@ def pinterest_fallback(url):
                     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 Chrome/131.0 Safari/537.36",
                     "X-Requested-With": "XMLHttpRequest",
-                    "X-Pinterest-PWS-Handler": "www/pin/[id].js",
+                    "X-Pinterest-PWS-Handler": "www/[username].js",
                     "Accept": "application/json",
                     "Referer": f"https://www.pinterest.com/pin/{pid}/"})
                 with urllib.request.urlopen(req, timeout=25) as r:
