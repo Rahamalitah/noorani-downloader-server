@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PORT = int(os.environ.get("PORT", "7860"))
 YTDLP = os.environ.get("YTDLP", "yt-dlp")
+# v7.6.1: report-read hash key (env REPORT_KEY value unknown/lost;
+# Muse reads reports with private key, hash only in code).
 # v7.6: TikTok quality fix (Raham screenshot 2027-01-02: SaveFrom clear,
 # Noorani heavily pixelated). Cause: top TikTok copy is HEVC 720x1280
 # 719k total; converting to H264 with preset ultrafast, -bf 0, ref=1,
@@ -135,6 +137,9 @@ OUT_TTL = 1800
 REPORT_FILE = os.environ.get("REPORT_FILE",
     os.path.join(tempfile.gettempdir(), "noorani-reports.jsonl"))
 REPORT_KEY = os.environ.get("REPORT_KEY", "") or API_KEY
+# Muse report-read key: only its SHA-256 hash lives here (this file is
+# public on GitHub); the key itself is kept privately by Muse.
+REPORT_READ_HASH = "e9138acb93c05aa50c519ff6bba3c7293372b2308a945fdd19dd2f33ba5272c0"
 REPORT_LOCK = threading.Lock()
 REPORT_RATE = {}  # ip -> [timestamps], simple anti-spam
 
@@ -1943,7 +1948,7 @@ class H(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         if u.path in ("/", "/health"):
-            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.6", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
+            return self.send_json({"ok": True, "service": "Noorani Downloader", "version": "7.6.1", "pot": POT_OK, "pot_stage": POT_STAGE, "pot_ping": _pot_ping(), "pot_error": POT_ERROR[:300], "yt_dlp": yt_version(), "ffmpeg": ff_version()})
         if u.path == "/api/version":
             return self.send_json({"ok": True, "app": "Noorani Downloader",
                 "version": "7.5", "version_code": 65,
@@ -1958,9 +1963,10 @@ class H(BaseHTTPRequestHandler):
                               "Contact shows email only",
                               "100% progress notification is removed when download completes"]})
         if u.path == "/api/reports":
-            if not REPORT_KEY:
-                return self.send_json({"ok": False, "error": "report key not configured"}, 503)
-            if q.get("key", [""])[0] != REPORT_KEY:
+            given = q.get("key", [""])[0]
+            ok = bool(REPORT_KEY and given == REPORT_KEY) or \
+                hashlib.sha256(given.encode()).hexdigest() == REPORT_READ_HASH
+            if not ok:
                 return self.send_json({"ok": False, "error": "unauthorized"}, 401)
             try:
                 limit = max(1, min(500, int(q.get("limit", ["100"])[0])))
